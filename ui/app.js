@@ -1,23 +1,121 @@
 const form = document.querySelector('#search-form');
 const queryInput = document.querySelector('#query');
 const methodSelect = document.querySelector('#method');
+const suggestionList = document.querySelector('#suggestions');
 const kInput = document.querySelector('#k');
 const candidatesInput = document.querySelector('#candidates');
 const rerankInput = document.querySelector('#rerank');
+const diversityInput = document.querySelector('#diversity');
 const compareInput = document.querySelector('#compare');
 const compareMethodField = document.querySelector('#compare-method-field');
 const compareMethodSelect = document.querySelector('#compare-method');
 const results = document.querySelector('#results');
 const status = document.querySelector('#status');
 const themeToggle = document.querySelector('#theme-toggle');
+const clearButton = document.querySelector('#clear');
 const slopInput = document.querySelector('#slop');
 const slopField = document.querySelector('#slop-field');
+const compareSlopInput = document.querySelector('#compare-slop');
+const compareSlopField = document.querySelector('#compare-slop-field');
+const proximityHint = document.querySelector('#proximity-hint');
 const advancedSearch = document.querySelector('#advanced-search');
 const exactPhraseInput = document.querySelector('#exact-phrase');
 const titleOnlyInput = document.querySelector('#title-only');
 const mustIncludeInput = document.querySelector('#must-include');
 const mustExcludeInput = document.querySelector('#must-exclude');
-const methods = ['bm25', 'dense', 'hybrid', 'proximity'];
+const suggestDelayMs = 150;
+const minSuggestChars = 2;
+let suggestTimer = null;
+let suggestRequest = 0;
+let activeSuggestion = -1;
+
+function closeSuggestions() {
+  suggestionList.hidden = true;
+  suggestionList.replaceChildren();
+  queryInput.setAttribute('aria-expanded', 'false');
+  activeSuggestion = -1;
+}
+
+function highlightSuggestion(index) {
+  const items = [...suggestionList.children];
+  activeSuggestion = items.length ? (index + items.length) % items.length : -1;
+  items.forEach((item, i) => item.setAttribute('aria-selected', String(i === activeSuggestion)));
+}
+
+function chooseSuggestion(title) {
+  queryInput.value = title;
+  closeSuggestions();
+  form.requestSubmit();
+}
+
+function showSuggestions(titles, typed) {
+  if (!titles.length) {
+    closeSuggestions();
+    return;
+  }
+  suggestionList.replaceChildren(...titles.map((title) => {
+    const item = document.createElement('li');
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', 'false');
+    // Bold the part the user already typed. textContent keeps it safe from HTML.
+    const strong = document.createElement('strong');
+    strong.textContent = title.slice(0, typed.length);
+    item.append(strong, document.createTextNode(title.slice(typed.length)));
+    // mousedown fires before the input loses focus, so the click is not lost.
+    item.addEventListener('mousedown', (event) => {
+      event.preventDefault();
+      chooseSuggestion(title);
+    });
+    return item;
+  }));
+  suggestionList.hidden = false;
+  queryInput.setAttribute('aria-expanded', 'true');
+  activeSuggestion = -1;
+}
+
+async function fetchSuggestions() {
+  const typed = queryInput.value.trim();
+  if (typed.length < minSuggestChars) {
+    closeSuggestions();
+    return;
+  }
+  const requestId = ++suggestRequest;
+  try {
+    const response = await fetch(`/api/suggest?q=${encodeURIComponent(typed)}`);
+    if (!response.ok) throw new Error('Suggestions failed');
+    const data = await response.json();
+    // Ignore answers to older keystrokes that arrive late.
+    if (requestId === suggestRequest) showSuggestions(data.suggestions || [], typed);
+  } catch (error) {
+    if (requestId === suggestRequest) closeSuggestions();
+  }
+}
+
+queryInput.addEventListener('input', () => {
+  clearTimeout(suggestTimer);
+  suggestTimer = setTimeout(fetchSuggestions, suggestDelayMs);
+});
+
+queryInput.addEventListener('keydown', (event) => {
+  if (suggestionList.hidden) return;
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    highlightSuggestion(activeSuggestion + 1);
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    highlightSuggestion(activeSuggestion - 1);
+  } else if (event.key === 'Enter' && activeSuggestion >= 0) {
+    event.preventDefault();
+    chooseSuggestion(suggestionList.children[activeSuggestion].textContent);
+  } else if (event.key === 'Escape') {
+    closeSuggestions();
+  }
+});
+
+queryInput.addEventListener('blur', closeSuggestions);
+
+const methods = ['bm25', 'dense', 'hybrid'];
+const proximityMethods = ['bm25', 'hybrid'];
 
 function updateCompareMethods() {
   const previous = compareMethodSelect.value;
@@ -61,7 +159,18 @@ function formatTiming(response) {
 }
 
 function updateSlopVisibility() {
-  slopField.hidden = methodSelect.value !== 'proximity';
+  // The selectors stay in the layout (invisible) so nothing else moves when the
+  // method changes.
+  const mainOn = proximityMethods.includes(methodSelect.value);
+  const compareOn = proximityMethods.includes(compareMethodSelect.value);
+  slopField.classList.toggle('is-inactive', !mainOn);
+  slopInput.disabled = !mainOn;
+  compareSlopField.classList.toggle('is-inactive', !compareOn);
+  compareSlopInput.disabled = !compareOn;
+  proximityHint.hidden = !(mainOn || (compareInput.checked && compareOn));
+  // Custom BM25 search applies to whichever column uses BM25.
+  const compared = compareInput.checked ? compareMethodSelect.value : null;
+  advancedSearch.hidden = ![methodSelect.value, compared].includes('bm25');
 }
 
 function renderColumn(response, query) {
@@ -73,7 +182,7 @@ function renderColumn(response, query) {
           <h3>${escapeHtml(hit.title || 'Untitled document')}</h3>
         </div>
         <p>${highlight(hit.text, query)}</p>
-        <div class="score">${response.reranked ? 'CrossEncoder' : response.method === 'dense' ? 'Cosine' : response.method === 'hybrid' ? 'RRF' : response.method==='proximity'? 'Proximity': 'BM25'}: ${Number(hit.score).toFixed(4)}</div>
+        <div class="score">${response.reranked ? 'CrossEncoder' : response.method === 'dense' ? 'Cosine' : response.method === 'hybrid' ? 'RRF' : 'BM25'}: ${Number(hit.score).toFixed(4)}</div>
       </article>`).join('')
     : '<div class="empty">No results.</div>';
 
@@ -87,7 +196,7 @@ function renderColumn(response, query) {
     </section>`;
 }
 
-async function searchOne(query, method) {
+async function searchOne(query, method, slopInputEl) {
   const response = await fetch('/api/search', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -97,7 +206,10 @@ async function searchOne(query, method) {
       k: Number(kInput.value),
       candidates: Number(candidatesInput.value),
       rerank: rerankInput.checked,
-      slop: Number(slopInput.value),
+      diversity: diversityInput.value !== '' ? Number(diversityInput.value) : null,
+      slop: proximityMethods.includes(method) && slopInputEl.value !== ''
+        ? Number(slopInputEl.value)
+        : null,
       exactPhrase: method === 'bm25' && exactPhraseInput.checked,
       titleOnly: method === 'bm25' && titleOnlyInput.checked,
       mustInclude: method === 'bm25' ? mustIncludeInput.value : '',
@@ -113,6 +225,10 @@ async function searchOne(query, method) {
 form.addEventListener('submit', async (event) => {
   event.preventEvent?.();
   event.preventDefault();
+  // A search ends any pending suggestion lookup.
+  clearTimeout(suggestTimer);
+  suggestRequest += 1;
+  closeSuggestions();
 
   const query = queryInput.value.trim();
   if (!query) return;
@@ -123,11 +239,12 @@ form.addEventListener('submit', async (event) => {
 
   try {
     const selected = methodSelect.value;
-    const selectedMethods = compareInput.checked
-      ? [selected, compareMethodSelect.value]
-      : [selected];
+    const searches = [[selected, slopInput]];
+    if (compareInput.checked) searches.push([compareMethodSelect.value, compareSlopInput]);
 
-    const responses = await Promise.all(selectedMethods.map((method) => searchOne(query, method)));
+    const responses = await Promise.all(
+      searches.map(([method, slopInputEl]) => searchOne(query, method, slopInputEl))
+    );
     results.style.setProperty('--columns', String(responses.length));
     results.innerHTML = responses.map((response) => renderColumn(response, query)).join('');
 
@@ -145,19 +262,29 @@ form.addEventListener('submit', async (event) => {
   }
 });
 
-methodSelect.addEventListener('change', updateCompareMethods);
+// Clear removes the results and the query. The settings stay as they are.
+clearButton.addEventListener('click', () => {
+  clearTimeout(suggestTimer);
+  suggestRequest += 1;
+  closeSuggestions();
+  results.innerHTML = '';
+  status.className = 'status';
+  status.textContent = '';
+  queryInput.value = '';
+  queryInput.focus();
+});
+
+methodSelect.addEventListener('change', () => {
+  updateCompareMethods();
+  updateSlopVisibility();
+});
 compareInput.addEventListener('change', () => {
   compareMethodField.hidden = !compareInput.checked;
+  updateSlopVisibility();
 });
+compareMethodSelect.addEventListener('change', updateSlopVisibility);
 updateCompareMethods();
-
-methodSelect.addEventListener('change', updateSlopVisibility);
 updateSlopVisibility();
-function updateAdvancedSearchVisibility() {
-  advancedSearch.hidden = methodSelect.value !== 'bm25';
-}
-methodSelect.addEventListener('change', updateAdvancedSearchVisibility);
-updateAdvancedSearchVisibility();
 
 const savedTheme = localStorage.getItem('ir-theme');
 if (savedTheme) {

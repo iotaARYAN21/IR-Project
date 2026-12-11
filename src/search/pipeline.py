@@ -9,18 +9,23 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
+from src.search.mmr import mmr_order, passage_similarity
 from src.search.hybrid import (
     HYBRID_DENSE_WEIGHT,
     HYBRID_RRF_K,
     reciprocal_rank_fusion,
 )
 
-METHODS = ("bm25", "dense", "hybrid","proximity")
+METHODS = ("bm25", "dense", "hybrid")
+# Largest proximity distance accepted. Any whole number from 0 up to this works;
+# the limit only guards against typing a huge value by mistake.
+MAX_SLOP = 100
+MIN_SUGGEST_CHARS = 2
 
 SearchFn = Callable[[str, int], list[tuple[str, float]]]
 FetchFn = Callable[[Sequence[str]], dict[str, dict]]
 RerankFn = Callable[[str, Sequence[str]], list[float]]
-ProximityFn = Callable[[str, int, int], list[tuple[str, float]]]
+SuggestFn = Callable[[str, int], list[tuple[str, int]]]
 
 
 @dataclass
@@ -47,13 +52,27 @@ class SearchEngine:
         dense: SearchFn | None = None,
         fetch: FetchFn | None = None,
         rerank: RerankFn | None = None,
-        proximity: ProximityFn | None = None,
+        suggest: SuggestFn | None = None,
     ):
         self._bm25 = bm25
         self._dense = dense
         self._fetch = fetch
         self._rerank = rerank
-        self._proximity = proximity
+        self._suggest = suggest
+
+    def suggest(self, prefix: str, limit: int = 8) -> list[str]:
+        """Article titles that start with what the user has typed so far.
+
+        Needs at least MIN_SUGGEST_CHARS characters; shorter input gives nothing,
+        because a one-letter prefix matches far too many titles to be useful.
+        """
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        prefix = prefix.strip()
+        if len(prefix) < MIN_SUGGEST_CHARS:
+            return []
+        titles = self._require(self._suggest, "title suggestions")(prefix, limit)
+        return [title for title, _ in titles]
 
     def search(
         self,
@@ -63,7 +82,8 @@ class SearchEngine:
         rerank: bool = False,
         candidates: int = 30,
         depth: int = 100,
-        slop: int = 2,
+        slop: int | None = None,
+        diversity: float | None = None,
         title_only: bool = False,
         must_include: str | None = None,
         must_exclude: str | None = None,
@@ -76,21 +96,26 @@ class SearchEngine:
         With rerank=True the best `candidates` documents from the chosen
         method are rescored by the CrossEncoder and the top k of those are
         returned. For hybrid search, `depth` documents are taken from each of
-        BM25 and dense search before fusing.
+        BM25 and dense search before fusing. `diversity` (0 to 1) re-orders the
+        candidates with MMR to reduce near-duplicate results; None or 0 is off.
+        `slop` turns on the proximity boost
+        in BM25 (also in the BM25 half of hybrid search); None leaves it off.
         """
         if method not in METHODS:
             raise ValueError(f"method must be one of {METHODS}, not {method!r}")
         if k < 1 or candidates < 1 or depth < 1:
             raise ValueError("k, candidates and depth must be at least 1")
-        if slop < 0 or slop > 20:
-            raise ValueError("slop must be between 0 and 20")
+        if slop is not None and not 0 <= slop <= MAX_SLOP:
+            raise ValueError(f"slop must be between 0 and {MAX_SLOP}")
+        if diversity is not None and not 0 <= diversity <= 1:
+            raise ValueError("diversity must be between 0 and 1")
 
         timings: dict[str, float] = {}
         started = time.perf_counter()
 
-        def timed(name, function, *args):
+        def timed(name, function, *args, **kwargs):
             begin = time.perf_counter()
-            result = function(*args)
+            result = function(*args, **kwargs)
             timings[name] = (
                 timings.get(name, 0.0) + (time.perf_counter() - begin) * 1000
             )
@@ -99,20 +124,31 @@ class SearchEngine:
         if not query.strip():
             return SearchResponse(query, method, rerank, [], timings)
 
-        pool = max(k, candidates) if rerank else k
+        pool = max(k, candidates) if rerank or diversity else k
         if method == "bm25":
-            bm25 = self._require(self._bm25, "BM25")
-            if title_only or must_include or must_exclude or exact_phrase:
-                ranked = timed("bm25", bm25, query, pool, title_only, must_include, must_exclude, exact_phrase)
-            else:
-                ranked = timed("bm25", bm25, query, pool)
+            options = {
+                "title_only": title_only,
+                "must_include": must_include,
+                "must_exclude": must_exclude,
+                "exact_phrase": exact_phrase,
+                "proximity_slop": slop,
+            }
+            # Pass only the options that are set, so a plain BM25 function works.
+            options = {
+                name: value
+                for name, value in options.items()
+                if value is not None and value is not False and value != ""
+            }
+            ranked = timed("bm25", self._require(self._bm25, "BM25"), query, pool, **options)
         elif method == "dense":
             ranked = timed("dense", self._require(self._dense, "dense"), query, pool)
-        elif method == "proximity":
-            ranked = timed("proximity",self._require(self._proximity,"proximity search"),query,pool,slop)
         else:
             bm25_hits = timed(
-                "bm25", self._require(self._bm25, "BM25"), query, max(depth, pool)
+                "bm25",
+                self._require(self._bm25, "BM25"),
+                query,
+                max(depth, pool),
+                **({} if slop is None else {"proximity_slop": slop}),
             )
             dense_hits = timed(
                 "dense", self._require(self._dense, "dense"), query, max(depth, pool)
@@ -143,6 +179,25 @@ class SearchEngine:
                 for (doc_id, _, doc), new_score in zip(entries, new_scores)
             ]
             entries.sort(key=lambda entry: -entry[1])
+
+        if diversity and len(entries) > 1:
+            # MMR picks from the whole candidate pool, using the current scores
+            # (the CrossEncoder's if reranked) as relevance.
+            similarity = timed(
+                "similarity",
+                passage_similarity,
+                [doc["title"] for _, _, doc in entries],
+                [doc["text"] for _, _, doc in entries],
+            )
+            order = timed(
+                "diversify",
+                mmr_order,
+                [score for _, score, _ in entries],
+                similarity,
+                k,
+                diversity,
+            )
+            entries = [entries[i] for i in order]
 
         hits = [
             Hit(doc_id, doc["title"], doc["text"], score)

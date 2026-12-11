@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>IR Search Console</title>
+  <title>NQSearch</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">IR<span>Search</span></div>
+    <div class="brand">NQ<span>Search</span></div>
     <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle theme">Dark</button>
   </header>
 
@@ -16,23 +16,33 @@
     <section class="search-panel" aria-label="Search settings">
       <form id="search-form">
         <div class="search-row">
-          <label class="search-box">
-            <span class="sr-only">Search query</span>
-            <input id="query" name="query" type="search" placeholder="Search the NQ document collection" autocomplete="off" required>
-          </label>
+          <div class="search-box">
+            <label>
+              <span class="sr-only">Search query</span>
+              <input id="query" name="query" type="search" placeholder="Search the NQ document collection" autocomplete="off" required
+                role="combobox" aria-autocomplete="list" aria-controls="suggestions" aria-expanded="false">
+            </label>
+            <ul id="suggestions" class="suggestions" role="listbox" aria-label="Article title suggestions" hidden></ul>
+          </div>
           <button class="search-button" type="submit">Search</button>
+          <button id="clear" class="clear-button" type="button">Clear</button>
         </div>
 
         <div class="controls">
-          <label>
-            Method
-            <select id="method">
-              <option value="bm25">BM25</option>
-              <option value="dense">Dense</option>
-              <option value="hybrid" selected>Hybrid</option>
-              <option value="proximity">Proximity Search</option>
-            </select>
-          </label>
+          <div class="method-group">
+            <label>
+              Method
+              <select id="method">
+                <option value="bm25">BM25</option>
+                <option value="dense">Dense</option>
+                <option value="hybrid" selected>Hybrid</option>
+              </select>
+            </label>
+            <label id="slop-field" class="slop-field is-inactive">
+              Proximity
+              <input id="slop" type="number" min="0" max="100" step="1" placeholder="Off" title="Leave empty for off. 0 = next to each other; larger = words may be further apart.">
+            </label>
+          </div>
 
           <label>
             Results
@@ -42,6 +52,11 @@
           <label>
             Candidates
             <input id="candidates" type="number" min="1" max="1000" step="1" value="30">
+          </label>
+
+          <label>
+            Diversity
+            <input id="diversity" type="number" min="0" max="1" step="0.1" placeholder="Off" title="Leave empty for off. 0 to 1: higher spreads the results out more by pushing down near-duplicates (MMR).">
           </label>
 
           <label class="switch-label">
@@ -54,24 +69,22 @@
             <span>Compare methods</span>
           </label>
 
-          <label id="compare-method-field" class="compare-method-field" hidden>
-            Compare against
-            <select id="compare-method"></select>
-          </label>
-
-          <label id="slop-field" hidden>
-          Proximity distance
-          <select id="slop">
-            <option value="0">0 - Exact phrase</option>
-            <option value="1">1 - Very close</option>
-            <option value="2" selected>2 - Close</option>
-            <option value="5">5 - Flexible</option>
-            <option value="10">10 - Very flexible</option>
-          </select>
-        </label>
+          <div id="compare-method-field" class="method-group" hidden>
+            <label>
+              Compare against
+              <select id="compare-method"></select>
+            </label>
+            <label id="compare-slop-field" class="slop-field is-inactive">
+              Proximity
+              <input id="compare-slop" type="number" min="0" max="100" step="1" placeholder="Off" title="Leave empty for off. 0 = next to each other; larger = words may be further apart.">
+            </label>
+          </div>
         </div>
+        <p id="proximity-hint" class="hint" hidden>Proximity (words apart): leave empty for off, 0 means next to each other, larger numbers allow the words to be further apart. It ranks passages with the query words close together higher, and applies to BM25 and hybrid only.</p>
+
         <details id="advanced-search" class="advanced-search" hidden>
-          <summary>Advanced search</summary>
+          <summary>Custom BM25 search</summary>
+          <p class="hint">These options apply to the BM25 results only.</p>
           <div class="controls advanced-controls">
             <label class="switch-label">
               <input id="exact-phrase" type="checkbox">
@@ -79,15 +92,15 @@
             </label>
             <label class="switch-label">
               <input id="title-only" type="checkbox">
-              <span>Search title only</span>
+              <span title="The main query must match the title. Must include / exclude still check title and text.">Search title only</span>
             </label>
             <label>
               Must include
-              <input id="must-include" type="text" maxlength="200" placeholder="e.g. policy">
+              <input id="must-include" type="text" maxlength="200" placeholder="e.g. policy" title="Every word must appear in the title or text.">
             </label>
             <label>
               Must exclude
-              <input id="must-exclude" type="text" maxlength="200" placeholder="e.g. sports">
+              <input id="must-exclude" type="text" maxlength="200" placeholder="e.g. sports" title="Passages that contain all of these words are left out.">
             </label>
           </div>
         </details>

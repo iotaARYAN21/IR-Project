@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from src.search.cli import Settings, apply_command, format_response, format_timings
 from src.search.documents import fetch_documents, load_corpus_texts
@@ -22,8 +23,9 @@ DOCS = {
 def make_engine(rerank=None):
     calls = {"bm25": [], "dense": [], "fetch": []}
 
-    def bm25(query, limit):
+    def bm25(query, limit, **options):
         calls["bm25"].append(limit)
+        calls.setdefault("bm25_options", []).append(options)
         return [("a", 9.0), ("b", 8.0), ("c", 7.0), ("d", 6.0)][:limit]
 
     def dense(query, limit):
@@ -33,12 +35,8 @@ def make_engine(rerank=None):
     def fetch(ids):
         calls["fetch"].append(list(ids))
         return {doc_id: DOCS[doc_id] for doc_id in ids if doc_id in DOCS}
-    
-    def proximity(query, limit, slop):
-        calls.setdefault("proximity", []).append(slop)
-        return [("b", 10.0), ("a", 8.0)][:limit]
-    
-    return SearchEngine(bm25, dense, fetch, rerank,proximity), calls
+
+    return SearchEngine(bm25, dense, fetch, rerank), calls
 
 
 class SearchEngineTests(unittest.TestCase):
@@ -132,23 +130,70 @@ class SearchEngineTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             engine.search("q", method="bm25", rerank=True)  # no reranker configured
 
-    def test_proximity_returns_proximity_results(self):
+    def test_proximity_is_passed_to_bm25_only_when_set(self):
         engine, calls = make_engine()
+        engine.search("q", method="bm25", k=2)
+        engine.search("q", method="bm25", k=2, slop=0)
+        self.assertEqual(calls["bm25_options"], [{}, {"proximity_slop": 0}])
 
-        response = engine.search(
-            "machine learning",
-            method="proximity",
-            k=2,
-            slop=3,
-        )
+    def test_proximity_applies_to_the_bm25_half_of_hybrid(self):
+        engine, calls = make_engine()
+        engine.search("q", method="hybrid", k=2, slop=3)
+        self.assertEqual(calls["bm25_options"], [{"proximity_slop": 3}])
+        engine.search("q", method="dense", k=2, slop=3)
+        self.assertEqual(len(calls["bm25_options"]), 1)  # dense ignores it
 
-        self.assertEqual(
-            [h.doc_id for h in response.hits],
-            ["b", "a"],
-        )
+    def test_diversity_pushes_down_passages_from_the_same_article(self):
+        docs = {
+            "a": {"title": "Nvidia", "text": "graphics chips"},
+            "b": {"title": "Nvidia", "text": "founded in 1993"},
+            "c": {"title": "Apple", "text": "fruit trees orchard"},
+            "d": {"title": "Linux", "text": "operating system kernel"},
+        }
+        with mock.patch.dict(DOCS, docs):
+            engine, calls = make_engine()
+            plain = engine.search("q", method="bm25", k=3, candidates=4)
+            diverse = engine.search("q", method="bm25", k=3, candidates=4, diversity=0.6)
+        self.assertEqual([h.doc_id for h in plain.hits], ["a", "b", "c"])
+        self.assertEqual([h.doc_id for h in diverse.hits], ["a", "c", "d"])
+        self.assertIn("diversify", diverse.timings_ms)
+        self.assertNotIn("diversify", plain.timings_ms)
+        self.assertEqual(calls["bm25"], [3, 4])  # diversity widened the pool to 4
 
-        self.assertEqual(calls["proximity"], [3])
-        self.assertIn("proximity", response.timings_ms)
+    def test_diversity_needs_no_vectors_and_rejects_a_bad_value(self):
+        engine, _ = make_engine()
+        self.assertEqual(len(engine.search("q", method="bm25", k=2, diversity=0.5).hits), 2)
+        with self.assertRaises(ValueError):
+            engine.search("q", method="bm25", diversity=1.5)
+
+    def test_suggest_returns_titles_and_needs_two_characters(self):
+        seen = []
+
+        def suggest(prefix, limit):
+            seen.append((prefix, limit))
+            return [("Jaguar", 40), ("Jaguar Cars", 12)]
+
+        engine = SearchEngine(suggest=suggest)
+        self.assertEqual(engine.suggest(" jag ", 5), ["Jaguar", "Jaguar Cars"])
+        self.assertEqual(seen, [("jag", 5)])
+        self.assertEqual(engine.suggest("j"), [])
+        self.assertEqual(seen, [("jag", 5)])  # one character: nothing asked
+        with self.assertRaises(ValueError):
+            engine.suggest("jag", limit=0)
+        with self.assertRaises(RuntimeError):
+            SearchEngine().suggest("jag")
+
+    def test_proximity_is_no_longer_a_separate_method(self):
+        engine, _ = make_engine()
+        with self.assertRaises(ValueError):
+            engine.search("q", method="proximity")
+
+    def test_rejects_slop_out_of_range(self):
+        engine, _ = make_engine()
+        for slop in (-1, 101):
+            with self.assertRaises(ValueError):
+                engine.search("q", method="bm25", slop=slop)
+
 
 class FetchDocumentsTests(unittest.TestCase):
     class FakeClient:
@@ -253,12 +298,18 @@ class CommandTests(unittest.TestCase):
             (settings.method, settings.rerank, settings.k, settings.candidates, settings.slop),
             ("dense", True, 5, 20, 0),
         )
+        apply_command(settings, ":slop off")
+        self.assertIsNone(settings.slop)
+        apply_command(settings, ":diversity 0.3")
+        self.assertEqual(settings.diversity, 0.3)
+        apply_command(settings, ":diversity off")
+        self.assertIsNone(settings.diversity)
         apply_command(settings, ":rerank off")
         self.assertFalse(settings.rerank)
 
     def test_bad_commands_raise_and_leave_settings_alone(self):
         settings = Settings()
-        for line in (":method nope", ":rerank maybe", ":k 0", ":k abc", ":slop -1", ":slop 21", ":slop abc", ":bogus", ":"):
+        for line in (":method nope", ":rerank maybe", ":k 0", ":k abc", ":slop -1", ":slop 101", ":diversity 2", ":diversity abc", ":diversity", ":slop abc", ":bogus", ":"):
             with self.subTest(line=line):
                 with self.assertRaises(ValueError):
                     apply_command(settings, line)

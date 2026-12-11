@@ -1,6 +1,6 @@
-# Information Retrieval Project
+# NQSearch: Information Retrieval Project
 
-This is a course project about building and comparing search methods using
+NQSearch is a course project about building and comparing search methods using
 the Natural Questions (NQ) dataset. The aim is to start with a BM25 baseline,
 then add other retrieval methods and search features, and compare their
 results using standard ranking metrics.
@@ -22,9 +22,8 @@ results using standard ranking metrics.
   exactly. See "Document embeddings" and "Dense (semantic) retrieval".
 - Added hybrid retrieval that fuses BM25 and dense results with reciprocal
   rank fusion (see "Hybrid retrieval").
-- Added a command-line search tool for BM25, dense, hybrid and proximity
-  retrieval, with optional reranking and per-stage timings (see "Live search").
-- Added a browser UI with proximity distance controls and BM25 Advanced Search
+- Added a command-line search tool for BM25, dense and hybrid retrieval, with optional reranking and per-stage timings (see "Live search").
+- Added a browser UI with a proximity boost for BM25 and BM25 Advanced Search
   options for exact phrases, required or excluded terms, and title-only search.
 - Added unit tests for the metrics, latency, fusion, dense search, encoder and
   search pipeline code.
@@ -46,20 +45,21 @@ no GPU). The tables come from the saved `results/*.json` files;
 Recall@100 is the recall of the 100 candidates each system returns, which is
 the ceiling for the reranker. Mean latency of hybrid and reranked systems is the
 sum of their stage means. The last column is the NDCG difference from BM25 with
-a paired bootstrap p-value.
+a significance mark (`*`).
 
 | System | NDCG@10 | MRR@10 | Recall@10 | Recall@100 | Mean latency (ms) | NDCG@10 vs BM25 | Queries |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | BM25 | 0.2802 | 0.2547 | 0.3900 | 0.6355 | 15.0 | baseline | 3452 |
-| Dense | 0.4464 | 0.3930 | 0.6559 | 0.8874 | 324.8 | +0.1662* (p < 0.0010) | 3452 |
-| Hybrid, equal weights (RRF k = 60) | 0.4247 | 0.3752 | 0.6167 | 0.8788 | 339.9 | +0.1446* (p < 0.0010) | 3452 |
-| Hybrid, tuned (dense 1.5, k = 10) † | 0.4779 | 0.4265 | 0.6829 | 0.8858 | 339.9 | +0.1977* (p < 0.0010) | 3452 |
-| BM25 + reranker | 0.4726 | 0.4441 | 0.5950 | 0.6355 | 3479.8 | +0.1924* (p < 0.0010) | 3452 |
-| Equal-weight hybrid + reranker | 0.5737 | 0.5264 | 0.7649 | 0.8788 | 3795.4 | +0.2935* (p < 0.0010) | 3452 |
-
-`*` = significant at p < 0.05 (paired bootstrap against BM25).
+| Dense | 0.4464 | 0.3930 | 0.6559 | 0.8874 | 324.8 | +0.1662 | 3452 |
+| Hybrid, equal weights (RRF k = 60) | 0.4247 | 0.3752 | 0.6167 | 0.8788 | 339.9 | +0.1446 | 3452 |
+| Hybrid, tuned (dense 1.5, k = 10) † | 0.4779 | 0.4265 | 0.6829 | 0.8858 | 339.9 | +0.1977 | 3452 |
+| BM25 + reranker | 0.4726 | 0.4441 | 0.5950 | 0.6355 | 3479.8 | +0.1924 | 3452 |
+| Equal-weight hybrid + reranker | 0.5737 | 0.5264 | 0.7649 | 0.8788 | 3795.4 | +0.2935 | 3452 |
+| Tuned hybrid + reranker † | 0.5741 | 0.5269 | 0.7657 | 0.8858 | 3571.4 | +0.2939 | 3452 |
 
 † Dense weight 1.5 (BM25 weight 1), RRF k 10, chosen on 1036 dev queries. The row covers all queries, including those dev queries, so it is slightly optimistic. On the 2416 held-out queries NDCG@10 is 0.4776, against 0.4276 for the equal-weight hybrid.
+
+The reranker erases the benefit of tuning the fusion. On the 2,416 held-out queries the tuned hybrid + reranker scores 0.5741 NDCG@10 and the equal-weight one 0.5735 (difference +0.0006, 95% CI -0.0012 to +0.0026, not significant), although the tuned hybrid is clearly better before reranking (0.4776 against 0.4276). The CrossEncoder reorders the same top 100 documents, so fusion only matters through which documents reach it (Recall@100 0.886 against 0.879). The tuned hybrid + reranker also shows a lower mean rerank time (3.2 s against 3.5 s per query). The two runs were not made under identical conditions, so treat that difference with caution.
 
 Latency by stage (per query):
 
@@ -72,6 +72,7 @@ Latency by stage (per query):
 | RRF fusion | 0.0 | 0.0 | 0.1 |
 | Rerank top-100 of BM25 | 3464.8 | 3366.3 | 4803.0 |
 | Rerank top-100 of equal-weight hybrid | 3455.5 | 3357.7 | 4978.4 |
+| Rerank top-100 of tuned hybrid | 3231.5 | 3184.2 | 4360.0 |
 
 ### Tuning the hybrid without overfitting
 
@@ -93,16 +94,16 @@ Roughly in the order we plan to do it:
 2. **CrossEncoder score caching.** The BM25 and hybrid candidate lists overlap
    heavily, so cached scores would save most of the reranking time. Not done.
 3. **Hybrid defaults.** The tuned setting (dense weight 1.5, RRF k = 10) is now
-   the default in the evaluator, pipeline and CLI. The reranker was run on the
-   equal-weight hybrid (`hybrid_equal_rerank`); reranking the tuned hybrid is not
-   needed to compare fusion settings.
+   the default in the evaluator, pipeline and CLI. The reranker was run on both
+   the equal-weight hybrid (`hybrid_equal_rerank`) and the tuned hybrid
+   (`hybrid_rerank`); see the results above.
 4. **A retrieval method that does not use BM25**, combined with semantic
    search. The method is not chosen yet. The simplest candidate is another
    Elasticsearch similarity (for example language-model Dirichlet scoring),
    which needs a second index.
 5. **Web UI improvements.** The UI now supports BM25, dense, hybrid and
-   proximity methods, reranking, side-by-side comparisons, highlighted terms,
-   proximity distance, and BM25 Advanced Search. Further work could add query
+   methods, reranking, side-by-side comparisons, highlighted terms, the
+   proximity boost, and BM25 Advanced Search. Further work could add query
    expansion, autocomplete and spelling correction ("Did you mean?"). The
    dense vectors take 4 GB of RAM, so memory use on the demo machine matters.
 6. **Search features:** query expansion, autocomplete, spelling correction
@@ -341,7 +342,7 @@ and distort the latency.
 ## Live search (command line)
 
 `src/search/cli.py` searches the passages interactively with BM25, dense,
-hybrid or proximity retrieval, with optional CrossEncoder reranking. It needs
+or hybrid retrieval, with optional CrossEncoder reranking. It needs
 Elasticsearch running (it supplies the passage text) and the same connection
 settings as the evaluators. Dense and hybrid search also need the document
 vectors.
@@ -350,12 +351,16 @@ vectors.
 python3 -m src.search.cli                                   # interactive
 python3 -m src.search.cli --method hybrid --query "who wrote hamlet"
 python3 -m src.search.cli --method bm25 --rerank --candidates 30 --k 5 --query "..."
-python3 -m src.search.cli --method proximity --slop 0 --query "climate change"
+python3 -m src.search.cli --method bm25 --slop 2 --query "climate change"
 ```
 
-For proximity search, `--slop` sets the phrase distance from 0 (exact phrase)
-to 20 (more flexible). The default is 2. In interactive mode, type a query or
-use `:method bm25|dense|hybrid|proximity`, `:slop N`, `:rerank on|off`, `:k N`,
+`--slop N` (any whole number from 0 to 100) turns on the **proximity boost** in BM25, and so also in the
+BM25 half of hybrid search: passages that contain the query words within N
+positions of each other get a higher score (0 means next to each other, in
+order). Other passages are still returned, so it only changes the ranking.
+It is off by default, which keeps the evaluated BM25 unchanged. In interactive
+mode, type a query or use `:method bm25|dense|hybrid`, `:slop off|N`,
+`:diversity off|X`, `:rerank on|off`, `:k N`,
 `:candidates N`, `:settings`, `:help` or `:quit`. Each answer lists the results
 with a short snippet and the time spent in every stage. Components load the
 first time they are used: the dense vectors take about 4 GB of RAM and some
@@ -363,13 +368,50 @@ seconds to load, and the reranker model is downloaded on first use. Reranking
 30 candidates on a CPU takes roughly half a second, and 100 candidates close to
 two seconds.
 
+### Diverse results (MMR)
+
+`--diversity X` (0 to 1) re-orders the candidates with Maximal Marginal Relevance
+so that near-duplicate passages are pushed down. Each pick maximises
+`(1 - X) * relevance - X * similarity to the results already picked`, where
+relevance is the current score, min-max scaled (the CrossEncoder's score if
+reranking is on). Two passages count as similar when:
+
+- they have the **same title**, meaning they come from the same Wikipedia
+  article (similarity 1), or
+- otherwise, by the **Jaccard similarity** of their words: shared words divided
+  by all words in either passage, ignoring case and very common words.
+
+This needs no vectors and works with every method. The candidate pool is
+`--candidates` (default 30). It is off by default and only used by live search,
+so the evaluated results are unchanged.
+
+Without it, the tuned hybrid's top 10 holds only 3.8 different articles on
+average, because several passages of one article rank together. With a pool of
+30 the number of distinct articles and the accuracy change like this (all 3,452
+queries):
+
+| Diversity | Distinct articles in top 10 | NDCG@10 | Recall@10 |
+| --- | --- | --- | --- |
+| off | 3.76 | 0.4779 | 0.6829 |
+| 0.2 | 4.80 | 0.4691 | 0.6705 |
+| 0.4 | 6.52 | 0.4303 | 0.6111 |
+| 0.6 | 7.23 | 0.3872 | 0.5345 |
+
+NQ has one relevant passage per query, so diversity can only lower the accuracy
+scores here. The similarity step takes about 2 ms per query.
+
 ## Web search UI
 
 The browser UI uses the same search pipeline. It supports method selection,
-reranking, method comparison and proximity distance. When BM25 is selected,
+reranking, method comparison, a diversity (MMR) setting, and the proximity
+boost, which applies to BM25 and hybrid. When BM25 is selected,
 expand **Advanced search** to request an exact phrase, require or exclude terms,
-or search titles only. These BM25 options apply to the BM25 result column when
-comparing methods. Follow [ui.md](ui.md) to start the UI and configure
+or search titles only. Title only applies to the main query. Required terms must all appear (each in
+the title or the text), and passages containing all the excluded words are left out. These BM25 options apply to the BM25 result column when
+comparing methods. Typing at least two characters in the search box shows
+article titles that start with them (autocomplete): the titles come from the
+exact-string `title.raw` field, are grouped, and are ranked by how many passages
+each has. Use the arrow keys and Enter, or click, to choose one. Follow [ui.md](ui.md) to start the UI and configure
 Elasticsearch.
 
 ## Saved results and significance testing

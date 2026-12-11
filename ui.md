@@ -1,4 +1,4 @@
-# UI setup and run commands
+# NQSearch UI: setup and run commands
 
 The UI is written with vanilla JavaScript, HTML, and CSS. There is no `.env` file and no JavaScript framework dependency.
 
@@ -17,7 +17,7 @@ python3 -m src.indexing.index_corpus --recreate
 ```
 
 ## 2. Set Elasticsearch connection variables
-
+Bu
 Linux/macOS:
 
 ```bash
